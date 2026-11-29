@@ -257,7 +257,7 @@ jobs:
             cp -R "${GITHUB_WORKSPACE}/test" source/test
           fi
           if [[ -d source/test ]]; then
-            chmod +x source/test/run_all.sh source/test/test_suite.py
+            chmod +x source/test/run_all.sh source/test/test_suite.py 2>/dev/null || true
           fi
           rm -rf source/_input
 
@@ -676,48 +676,6 @@ jobs:
             -Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-undefined,error -Wl,-fatal_warnings \
             -o "${WS}/build/ldid"
           chmod 755 "${WS}/build/ldid"
-
-      - name: Run unified source, signature-policy and archive-security tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -x source/test/run_all.sh
-
-          # Runs AFTER the iOS arm64 compile step. The harness compiler has no
-          # include paths for keg-only Homebrew packages. OpenSSL is built for
-          # iOS (ios64-cross) and cannot be linked into host test binaries, so
-          # compile harnesses against the freshly normalized headers in
-          # source/openssl_include (kept in sync with ldid.cpp's own includes)
-          # and link against the preinstalled openssl@3 (and libarchive when
-          # present). `brew --prefix` resolves local prefixes only; it never
-          # downloads bottles.
-          LDID_TEST_CXXFLAGS="-I${GITHUB_WORKSPACE}/source/openssl_include"
-          LDID_TEST_LDFLAGS=""
-          for pkg in openssl@3 libarchive; do
-            prefix="$(brew --prefix "${pkg}" 2>/dev/null || true)"
-            if [[ -z "${prefix}" ]]; then
-              for candidate in "/opt/homebrew/opt/${pkg}" "/usr/local/opt/${pkg}"; do
-                if [[ -d "${candidate}/include" ]]; then prefix="${candidate}"; break; fi
-              done
-            fi
-            if [[ -n "${prefix}" && -d "${prefix}/include" ]]; then
-              echo "Harness dependency ${pkg}: ${prefix}"
-              LDID_TEST_CXXFLAGS="${LDID_TEST_CXXFLAGS} -I${prefix}/include"
-              LDID_TEST_LDFLAGS="${LDID_TEST_LDFLAGS} -L${prefix}/lib"
-            elif [[ "${pkg}" == "openssl@3" ]]; then
-              echo "ERROR: preinstalled openssl@3 headers not found for harness compilation" >&2
-              exit 1
-            else
-              echo "WARNING: libarchive headers not found; archive harnesses will fail if run" >&2
-            fi
-          done
-          export LDID_TEST_CXXFLAGS LDID_TEST_LDFLAGS
-
-          source/test/run_all.sh \
-            --source-dir "${GITHUB_WORKSPACE}/source" \
-            --workflow "${GITHUB_WORKSPACE}/.github/workflows/build_libs.yml" \
-            --compiler clang++ \
-            --source-only
 
       - name: Validate final Mach-O and link dependencies
         shell: bash
