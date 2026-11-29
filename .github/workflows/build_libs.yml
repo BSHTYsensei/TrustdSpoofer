@@ -88,7 +88,12 @@ jobs:
             echo "ERROR: pinned Xcode 16.4 is missing at ${DEVELOPER_DIR}" >&2
             exit 1
           }
-          XCODE_VERSION="$(xcodebuild -version | awk '/^Xcode / { print $2; exit }')"
+          # Consume xcodebuild's full output before parsing. `awk ... exit`
+          # (or any early-closing pipe) sends SIGPIPE to the Foundation-based
+          # xcodebuild, which does not handle it and aborts with
+          # NSFileHandleOperationException: Broken pipe (exit 134).
+          XCODE_OUTPUT="$(xcodebuild -version)"
+          XCODE_VERSION="$(printf '%s\n' "${XCODE_OUTPUT}" | awk '/^Xcode / { print $2 }')"
           if [[ "${XCODE_VERSION}" != "16.4" ]]; then
             echo "ERROR: expected pinned Xcode 16.4, got ${XCODE_VERSION:-unknown}" >&2
             exit 1
@@ -99,7 +104,8 @@ jobs:
           cmake --version
           ninja --version
           pkgconf --version
-          make --version | head -n 1
+          MAKE_VERSION="$(make --version)"
+          printf '%s\n' "${MAKE_VERSION}" | awk 'NR == 1 { print; exit }'
           sysctl -n hw.ncpu
           echo "Release optimization: ${OPT_CFLAGS} ${LTO_CFLAGS}"
           echo "Target SDK: iPhoneOS${IOS_SDK_VERSION}.sdk; deployment target: iOS ${IOS_DEPLOYMENT_TARGET}"
@@ -185,8 +191,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf source third_party build-deps theos-build build dist deps-package
-          mkdir -p source third_party build-deps theos-build build dist deps-package
+          rm -rf source third_party build-deps theos-build build dist
+          mkdir -p source third_party build-deps theos-build build dist
 
           # Accept any of these repository layouts:
           #   ./ldid.cpp + ./ldid.hpp
@@ -770,34 +776,20 @@ jobs:
             exit 1
           fi
 
-      - name: Package binary and rebuilt dependency tree
+      - name: Package binary
         shell: bash
         run: |
           set -euo pipefail
           WS="${GITHUB_WORKSPACE}"
-          mkdir -p "${WS}/dist" "${WS}/deps-package/source" "${WS}/deps-package/third_party"
+          mkdir -p "${WS}/dist"
 
           cp "${WS}/build/ldid" "${WS}/dist/ldid"
           chmod 755 "${WS}/dist/ldid"
-
-          cp "${WS}/source/ldid.cpp" "${WS}/source/ldid.hpp" "${WS}/deps-package/source/"
-          cp -R "${WS}/source/libplist_include" "${WS}/source/libplist_lib" \
-            "${WS}/source/openssl_include" "${WS}/source/openssl_lib" \
-            "${WS}/deps-package/source/"
-          cp -R "${WS}/third_party/curl" "${WS}/third_party/curl-headers" \
-            "${WS}/third_party/libarchive" "${WS}/third_party/xz" \
-            "${WS}/third_party/zstd" "${WS}/third_party/bzip2" \
-            "${WS}/deps-package/third_party/"
 
           cd "${WS}/dist"
           zip -9 -q ldid-ios-arm64.zip ldid
           shasum -a 256 ldid ldid-ios-arm64.zip
           ls -lh ldid ldid-ios-arm64.zip
-
-          cd "${WS}/deps-package"
-          zip -9 -qr "${WS}/dist/ldid-ios-arm64-dependencies.zip" source third_party
-          shasum -a 256 "${WS}/dist/ldid-ios-arm64-dependencies.zip"
-          ls -lh "${WS}/dist/ldid-ios-arm64-dependencies.zip"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -806,6 +798,5 @@ jobs:
           path: |
             dist/ldid
             dist/ldid-ios-arm64.zip
-            dist/ldid-ios-arm64-dependencies.zip
           if-no-files-found: error
           retention-days: 14
