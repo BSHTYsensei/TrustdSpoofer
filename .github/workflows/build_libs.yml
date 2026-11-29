@@ -9,6 +9,7 @@ on:
       - "ldid.hpp"
       - "ldid/**"
       - "tests/**"
+      - "test/**"
       - "README.md"
       - ".github/workflows/build_libs.yml"
   pull_request:
@@ -18,6 +19,7 @@ on:
       - "ldid.hpp"
       - "ldid/**"
       - "tests/**"
+      - "test/**"
       - "README.md"
       - ".github/workflows/build_libs.yml"
 
@@ -32,7 +34,7 @@ env:
   IOS_SDK_VERSION: "16.5"
   IOS_SDK_URL: "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz"
   IOS_SDK_SHA256: "5e0fd3f01266cce4ce012d4a99b38eb56578fca40d09edc81cd83dee958202fb"
-  IOS_DEPLOYMENT_TARGET: "16.0"
+  IOS_DEPLOYMENT_TARGET: "14.0"
   OPENSSL_VERSION: "openssl-4.1.0"
   CURL_VERSION: "8.23.0"
   LIBPLIST_VERSION: "2.8.0"
@@ -47,6 +49,10 @@ jobs:
   build-ios-arm64:
     name: iOS device arm64 / static dependencies
     runs-on: macos-15
+    # Xcode 16.4 is intentionally pinned: it retains ld_classic for the iOS 14
+    # C++ weak-symbol compatibility workaround. Xcode 27 removed ld_classic.
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     timeout-minutes: 90
 
     steps:
@@ -78,6 +84,15 @@ jobs:
             echo "${TOOL_DIR}" >> "${GITHUB_PATH}"
           fi
 
+          test -d "${DEVELOPER_DIR}" || {
+            echo "ERROR: pinned Xcode 16.4 is missing at ${DEVELOPER_DIR}" >&2
+            exit 1
+          }
+          XCODE_VERSION="$(xcodebuild -version | awk '/^Xcode / { print $2; exit }')"
+          if [[ "${XCODE_VERSION}" != "16.4" ]]; then
+            echo "ERROR: expected pinned Xcode 16.4, got ${XCODE_VERSION:-unknown}" >&2
+            exit 1
+          fi
           xcodebuild -version
           xcode-select -p
           clang --version
@@ -125,6 +140,46 @@ jobs:
           echo "IOS_AR=$(xcrun --find ar)" >> "${GITHUB_ENV}"
           echo "IOS_RANLIB=$(xcrun --find ranlib)" >> "${GITHUB_ENV}"
           echo "BUILD_JOBS=$(sysctl -n hw.ncpu)" >> "${GITHUB_ENV}"
+
+      - name: Verify generic arm64 baseline and NEON intrinsics
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/ldid-arm64-neon-check.c" <<'EOF'
+          #include <arm_neon.h>
+          #if !defined(__aarch64__) || !defined(__ARM_NEON)
+          #error "Expected baseline AArch64 Advanced SIMD (NEON) support"
+          #endif
+          int ldid_arm64_neon_probe(void) {
+              const uint8x16_t a = vdupq_n_u8(1);
+              const uint8x16_t b = vaddq_u8(a, a);
+              return (int)vgetq_lane_u8(b, 0);
+          }
+          EOF
+          "${IOS_CC}" -std=c11 -target "arm64-apple-ios${IOS_DEPLOYMENT_TARGET}" \
+            -isysroot "${IOS_SDK_PATH}" -fsyntax-only "${RUNNER_TEMP}/ldid-arm64-neon-check.c"
+          echo "Verified: generic arm64 / iOS ${IOS_DEPLOYMENT_TARGET} NEON intrinsics compile."
+          echo "No architecture-specific -mcpu or unconditional +crc flags are used."
+
+      - name: Verify iOS 14 classic-linker compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/ldid-linker-check.c" <<'EOF'
+          int main(void) { return 0; }
+          EOF
+          "${IOS_CC}" -target "arm64-apple-ios${IOS_DEPLOYMENT_TARGET}" \
+            -isysroot "${IOS_SDK_PATH}" \
+            "${RUNNER_TEMP}/ldid-linker-check.c" -Wl,-ld_classic \
+            -o "${RUNNER_TEMP}/ldid-linker-check"
+          BUILD_INFO="$(xcrun vtool -show-build "${RUNNER_TEMP}/ldid-linker-check")"
+          printf '%s\n' "${BUILD_INFO}"
+          MINOS_RECORDED="$(awk '$1 == "minos" { print $2; exit }' <<<"${BUILD_INFO}")"
+          if [[ "${MINOS_RECORDED}" != "${IOS_DEPLOYMENT_TARGET}" ]]; then
+            echo "ERROR: classic-linker smoke test did not emit minos ${IOS_DEPLOYMENT_TARGET}" >&2
+            exit 1
+          fi
+          echo "Verified: pinned Xcode linker accepts -ld_classic and emits iOS ${MINOS_RECORDED}."
 
       - name: Prepare source tree and output directories
         shell: bash
@@ -180,10 +235,23 @@ jobs:
             cp "${SOURCE_ROOT}/${file}" "source/${file}"
           done
 
-          # Bring the regression test with the source package when building from ldid.zip.
-          if [[ "${SOURCE_ROOT}" != "${GITHUB_WORKSPACE}" && -f "${SOURCE_ROOT}/tests/ldid_source_checks.py" ]]; then
-            mkdir -p tests
-            cp "${SOURCE_ROOT}/tests/ldid_source_checks.py" tests/ldid_source_checks.py
+          # Bring both focused legacy tests and the unified test/ suite into the staged source tree.
+          if [[ -f "${SOURCE_ROOT}/tests/ldid_source_checks.py" ]]; then
+            mkdir -p source/tests
+            cp "${SOURCE_ROOT}/tests/ldid_source_checks.py" source/tests/ldid_source_checks.py
+          elif [[ -f "${GITHUB_WORKSPACE}/tests/ldid_source_checks.py" ]]; then
+            mkdir -p source/tests
+            cp "${GITHUB_WORKSPACE}/tests/ldid_source_checks.py" source/tests/ldid_source_checks.py
+          fi
+          if [[ -d "${SOURCE_ROOT}/test" ]]; then
+            rm -rf source/test
+            cp -R "${SOURCE_ROOT}/test" source/test
+          elif [[ -d "${GITHUB_WORKSPACE}/test" ]]; then
+            rm -rf source/test
+            cp -R "${GITHUB_WORKSPACE}/test" source/test
+          fi
+          if [[ -d source/test ]]; then
+            chmod +x source/test/run_all.sh source/test/test_suite.py
           fi
           rm -rf source/_input
 
@@ -205,15 +273,6 @@ jobs:
           echo "Prepared source files:"
           ls -lh source/ldid.cpp source/ldid.hpp
 
-      - name: Run source regression tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 tests/ldid_source_checks.py \
-            --source-dir "${GITHUB_WORKSPACE}/source" \
-            --workflow "${GITHUB_WORKSPACE}/.github/workflows/build_libs.yml" \
-            --compiler clang++
-
       - name: Build OpenSSL static libraries for iOS arm64
         shell: bash
         run: |
@@ -230,7 +289,7 @@ jobs:
           export IPHONEOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}"
           export CROSS_TOP="${WS}/build-deps/ios-cross-root"
           export CROSS_SDK="iPhoneOS${IOS_SDK_VERSION}.sdk"
-          export CROSS_COMPILE="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/bin/"
+          export CROSS_COMPILE="${DEVELOPER_DIR}/Toolchains/XcodeDefault.xctoolchain/usr/bin/"
           mkdir -p "${CROSS_TOP}/SDKs"
           ln -sfn "${SDK}" "${CROSS_TOP}/SDKs/${CROSS_SDK}"
           export PATH="${CROSS_COMPILE}:${PATH}"
@@ -313,13 +372,15 @@ jobs:
           WS="${GITHUB_WORKSPACE}"
           SDK="${IOS_SDK_PATH}"
           PREFIX="${WS}/third_party/xz"
+          export CC="${IOS_CC}"
+          export CXX="${IOS_CXX}"
 
           git clone --depth 1 --branch "${XZ_VERSION}" \
             https://github.com/tukaani-project/xz.git "${WS}/build-deps/xz-src"
           cmake -S "${WS}/build-deps/xz-src" -B "${WS}/build-deps/xz-build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS_RELEASE="${OPT_CFLAGS} ${LTO_CFLAGS}" \
-            -DCMAKE_CXX_FLAGS_RELEASE="${OPT_CFLAGS} ${LTO_CFLAGS}" \
+            -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG -ffunction-sections -fdata-sections ${LTO_CFLAGS}" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG -ffunction-sections -fdata-sections ${LTO_CFLAGS}" \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT="${SDK}" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -330,6 +391,7 @@ jobs:
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_TESTING=OFF \
             -DXZ_NLS=OFF \
+            -DXZ_ARM64_CRC32=ON \
             -DXZ_TOOL_XZ=OFF \
             -DXZ_TOOL_XZDEC=OFF \
             -DXZ_TOOL_LZMADEC=OFF \
@@ -337,6 +399,15 @@ jobs:
             -DXZ_TOOL_SYMLINKS=OFF \
             -DXZ_TOOL_SYMLINKS_LZMA=OFF \
             -DXZ_TOOL_SCRIPTS=OFF
+          XZ_CACHE="${WS}/build-deps/xz-build/CMakeCache.txt"
+          if ! grep -Eq '^HAVE_ARM64_CRC32:[^=]+=1$' "${XZ_CACHE}"; then
+            echo "ERROR: liblzma ARM64 CRC32 intrinsic probe failed" >&2
+            exit 1
+          fi
+          if ! grep -Eq '^HAVE_SYSCTLBYNAME:[^=]+=1$' "${XZ_CACHE}"; then
+            echo "ERROR: liblzma Darwin runtime feature-detection probe failed" >&2
+            exit 1
+          fi
           cmake --build "${WS}/build-deps/xz-build" --parallel "${BUILD_JOBS}"
           cmake --install "${WS}/build-deps/xz-build"
           test -f "${PREFIX}/ios-arm64/liblzma.a"
@@ -350,6 +421,8 @@ jobs:
           WS="${GITHUB_WORKSPACE}"
           SDK="${IOS_SDK_PATH}"
           PREFIX="${WS}/third_party/zstd"
+          export CC="${IOS_CC}"
+          export CXX="${IOS_CXX}"
 
           git clone --depth 1 --branch "${ZSTD_VERSION}" \
             https://github.com/facebook/zstd.git "${WS}/build-deps/zstd-src"
@@ -368,6 +441,9 @@ jobs:
             -DZSTD_BUILD_SHARED=OFF \
             -DZSTD_BUILD_TESTS=OFF \
             -DZSTD_MULTITHREAD_SUPPORT=OFF
+          # arm64 Apple Clang defines __ARM_NEON for the baseline AArch64 ABI.
+          # Keep Zstandard's NEON intrinsics enabled; do not define
+          # ZSTD_NO_INTRINSICS and do not add x86-only ZSTD_DISABLE_ASM/BMI2 flags.
           cmake --build "${WS}/build-deps/zstd-build" --parallel "${BUILD_JOBS}"
           cmake --install "${WS}/build-deps/zstd-build"
           test -f "${PREFIX}/ios-arm64/libzstd.a"
@@ -458,6 +534,8 @@ jobs:
           XZ_PREFIX="${WS}/third_party/xz"
           ZSTD_PREFIX="${WS}/third_party/zstd"
           BZIP2_PREFIX="${WS}/third_party/bzip2"
+          export CC="${IOS_CC}"
+          export CXX="${IOS_CXX}"
 
           git clone --depth 1 --branch "${LIBARCHIVE_VERSION}" \
             https://github.com/libarchive/libarchive.git "${WS}/build-deps/libarchive-src"
@@ -550,25 +628,6 @@ jobs:
           test -f third_party/curl-headers/curl/curl.h
           test -f third_party/libarchive/include/archive.h
 
-      - name: iOS arm64 syntax-only compile
-        shell: bash
-        run: |
-          set -euo pipefail
-          WS="${GITHUB_WORKSPACE}"
-          SDK="${IOS_SDK_PATH}"
-          "${IOS_CXX}" \
-            -std=c++20 -fsyntax-only ${OPT_CFLAGS} -fvisibility=hidden \
-            -target "arm64-apple-ios${IOS_DEPLOYMENT_TARGET}" \
-            -isysroot "${SDK}" \
-            -I"${WS}/source/libplist_include" \
-            -I"${WS}/source/openssl_include" \
-            -I"${WS}/third_party/curl-headers" \
-            -I"${WS}/third_party/libarchive/include" \
-            -I"${WS}/third_party/xz/include" \
-            -I"${WS}/third_party/zstd/include" \
-            -I"${WS}/third_party/bzip2/include" \
-            "${WS}/source/ldid.cpp"
-
       - name: Compile ldid for iOS arm64
         shell: bash
         run: |
@@ -579,6 +638,8 @@ jobs:
 
           cp "${WS}/source/ldid.cpp" "${WS}/source/ldid.hpp" "${WS}/theos-build/"
 
+          # Apple documents a new-linker weak-symbol runtime crash on iOS 14.
+          # Use the classic linker for the iOS 14 compatibility floor.
           "${IOS_CXX}" \
             -std=c++20 ${OPT_CFLAGS} ${LTO_CFLAGS} -fvisibility=hidden \
             -target "arm64-apple-ios${IOS_DEPLOYMENT_TARGET}" \
@@ -605,9 +666,52 @@ jobs:
             -framework CFNetwork \
             -framework Foundation \
             -lxml2 -liconv -lz \
-            -Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-undefined,error \
+            -Wl,-ld_classic \
+            -Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-undefined,error -Wl,-fatal_warnings \
             -o "${WS}/build/ldid"
           chmod 755 "${WS}/build/ldid"
+
+      - name: Run unified source, signature-policy and archive-security tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x source/test/run_all.sh
+
+          # Runs AFTER the iOS arm64 compile step. The harness compiler has no
+          # include paths for keg-only Homebrew packages. OpenSSL is built for
+          # iOS (ios64-cross) and cannot be linked into host test binaries, so
+          # compile harnesses against the freshly normalized headers in
+          # source/openssl_include (kept in sync with ldid.cpp's own includes)
+          # and link against the preinstalled openssl@3 (and libarchive when
+          # present). `brew --prefix` resolves local prefixes only; it never
+          # downloads bottles.
+          LDID_TEST_CXXFLAGS="-I${GITHUB_WORKSPACE}/source/openssl_include"
+          LDID_TEST_LDFLAGS=""
+          for pkg in openssl@3 libarchive; do
+            prefix="$(brew --prefix "${pkg}" 2>/dev/null || true)"
+            if [[ -z "${prefix}" ]]; then
+              for candidate in "/opt/homebrew/opt/${pkg}" "/usr/local/opt/${pkg}"; do
+                if [[ -d "${candidate}/include" ]]; then prefix="${candidate}"; break; fi
+              done
+            fi
+            if [[ -n "${prefix}" && -d "${prefix}/include" ]]; then
+              echo "Harness dependency ${pkg}: ${prefix}"
+              LDID_TEST_CXXFLAGS="${LDID_TEST_CXXFLAGS} -I${prefix}/include"
+              LDID_TEST_LDFLAGS="${LDID_TEST_LDFLAGS} -L${prefix}/lib"
+            elif [[ "${pkg}" == "openssl@3" ]]; then
+              echo "ERROR: preinstalled openssl@3 headers not found for harness compilation" >&2
+              exit 1
+            else
+              echo "WARNING: libarchive headers not found; archive harnesses will fail if run" >&2
+            fi
+          done
+          export LDID_TEST_CXXFLAGS LDID_TEST_LDFLAGS
+
+          source/test/run_all.sh \
+            --source-dir "${GITHUB_WORKSPACE}/source" \
+            --workflow "${GITHUB_WORKSPACE}/.github/workflows/build_libs.yml" \
+            --compiler clang++ \
+            --source-only
 
       - name: Validate final Mach-O and link dependencies
         shell: bash
@@ -623,14 +727,20 @@ jobs:
           printf '%s\n' "${BUILD_INFO}"
 
           SDK_RECORDED="$(awk '$1 == "sdk" { print $2; exit }' <<<"${BUILD_INFO}")"
+          MINOS_RECORDED="$(awk '$1 == "minos" { print $2; exit }' <<<"${BUILD_INFO}")"
           PLATFORM_RECORDED="$(awk '$1 == "platform" { print $2; exit }' <<<"${BUILD_INFO}")"
           echo "SDK archive directory: iPhoneOS${IOS_SDK_VERSION}.sdk"
           echo "SDKSettings.plist Version: ${SDK_METADATA_VERSION:-<missing>}"
           echo "Recorded Mach-O platform: ${PLATFORM_RECORDED:-<missing>}"
+          echo "Recorded Mach-O minimum OS: ${MINOS_RECORDED:-<missing>}"
           echo "Recorded Mach-O SDK version: ${SDK_RECORDED:-<missing>}"
 
           if [[ "${PLATFORM_RECORDED}" != "IOS" ]]; then
             echo "ERROR: final ldid binary does not record the iOS device platform (got '${PLATFORM_RECORDED:-missing}')" >&2
+            exit 1
+          fi
+          if [[ "${MINOS_RECORDED}" != "${IOS_DEPLOYMENT_TARGET}" ]]; then
+            echo "ERROR: final binary minimum OS '${MINOS_RECORDED:-missing}' does not match iOS ${IOS_DEPLOYMENT_TARGET}" >&2
             exit 1
           fi
 
