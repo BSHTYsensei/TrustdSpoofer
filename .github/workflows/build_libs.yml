@@ -129,6 +129,7 @@ jobs:
           test -f "${SDK}/SDKSettings.plist"
           test -f "${SDK}/usr/include/mach-o/loader.h"
           test -f "${SDK}/usr/lib/libz.tbd"
+          test -f "${SDK}/usr/lib/libiconv.tbd"
           test -d "${SDK}/System/Library/Frameworks/Security.framework"
 
           SDK_METADATA_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :Version' "${SDK}/SDKSettings.plist" | tr -d '[:space:]')"
@@ -565,6 +566,7 @@ jobs:
             -DENABLE_CAT=OFF \
             -DENABLE_UNZIP=OFF \
             -DENABLE_OPENSSL=OFF \
+            -DENABLE_ICONV=ON \
             -DENABLE_LIBXML2=OFF \
             -DENABLE_BSDXML=OFF \
             -DENABLE_EXPAT=OFF \
@@ -592,6 +594,18 @@ jobs:
           test -f "${PREFIX}/include/archive.h"
           test -f "${PREFIX}/include/archive_entry.h"
           xcrun lipo -info "${PREFIX}/ios-arm64/libarchive.a"
+
+          # Guard the -liconv dependency: if libarchive ever stops referencing
+          # iconv (or the option silently flips off), the final link check here
+          # fails instead of shipping a binary that cannot link on device.
+          ICONV_SYMBOLS="$(xcrun nm -u "${PREFIX}/ios-arm64/libarchive.a" 2>/dev/null || true)"
+          if ! grep -q '_iconv_open' <<<"${ICONV_SYMBOLS}"; then
+            if ! strings -a "${PREFIX}/ios-arm64/libarchive.a" | grep -q '_iconv_open'; then
+              echo "ERROR: libarchive.a has no iconv_open reference; ENABLE_ICONV did not take effect" >&2
+              exit 1
+            fi
+          fi
+          echo "Verified: libarchive.a references iconv_open, so final link needs -liconv."
 
       - name: Normalize dependency headers and verify static library architectures
         shell: bash
@@ -646,6 +660,14 @@ jobs:
 
           # Apple documents a new-linker weak-symbol runtime crash on iOS 14.
           # Use the classic linker for the iOS 14 compatibility floor.
+          #
+          # libarchive is built with ENABLE_ICONV=ON (the upstream default), so
+          # archive_string.c calls iconv_open/iconv/iconv_close. On Apple
+          # platforms iconv lives in libiconv.tbd, not libSystem, so a statically
+          # linked libarchive.a requires an explicit -liconv at final link time.
+          # libxml2 is intentionally NOT linked: libarchive is configured with
+          # ENABLE_LIBXML2=OFF / ENABLE_BSDXML=OFF / ENABLE_EXPAT=OFF, and ldid.cpp
+          # itself has no libxml2 calls.
           "${IOS_CXX}" \
             -std=c++20 ${OPT_CFLAGS} ${LTO_CFLAGS} -fvisibility=hidden \
             -fvisibility-inlines-hidden -fno-rtti \
@@ -672,6 +694,7 @@ jobs:
             -framework SystemConfiguration \
             -framework CFNetwork \
             -framework Foundation \
+            -liconv \
             -lz \
             -Wl,-ld_classic \
             -Wl,-x \
