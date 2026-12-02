@@ -42,7 +42,7 @@ env:
   XZ_VERSION: "v5.8.4"
   ZSTD_VERSION: "v1.5.7"
   BZIP2_VERSION: "1.0.8"
-  OPT_CFLAGS: "-O3 -DNDEBUG -ffunction-sections -fdata-sections"
+  OPT_CFLAGS: "-O3 -DNDEBUG -fomit-frame-pointer -ffunction-sections -fdata-sections"
   LTO_CFLAGS: "-flto=thin"
 
 jobs:
@@ -385,8 +385,8 @@ jobs:
             https://github.com/tukaani-project/xz.git "${WS}/build-deps/xz-src"
           cmake -S "${WS}/build-deps/xz-src" -B "${WS}/build-deps/xz-build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG -ffunction-sections -fdata-sections ${LTO_CFLAGS}" \
-            -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG -ffunction-sections -fdata-sections ${LTO_CFLAGS}" \
+            -DCMAKE_C_FLAGS_RELEASE="${OPT_CFLAGS} ${LTO_CFLAGS}" \
+            -DCMAKE_CXX_FLAGS_RELEASE="${OPT_CFLAGS} ${LTO_CFLAGS}" \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT="${SDK}" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -521,7 +521,7 @@ jobs:
             --disable-ldap --disable-ldaps \
             --disable-ftp --disable-file --disable-rtsp --disable-dict \
             --disable-telnet --disable-tftp --disable-pop3 --disable-imap \
-            --disable-smb --disable-gopher --disable-mqtt \
+            --disable-gopher --disable-mqtt \
             --disable-docs --disable-manual
           make -j"${BUILD_JOBS}"
           make install
@@ -648,6 +648,7 @@ jobs:
           # Use the classic linker for the iOS 14 compatibility floor.
           "${IOS_CXX}" \
             -std=c++20 ${OPT_CFLAGS} ${LTO_CFLAGS} -fvisibility=hidden \
+            -fvisibility-inlines-hidden -fno-rtti \
             -target "arm64-apple-ios${IOS_DEPLOYMENT_TARGET}" \
             -isysroot "${SDK}" \
             -I"${WS}/source/libplist_include" \
@@ -671,8 +672,9 @@ jobs:
             -framework SystemConfiguration \
             -framework CFNetwork \
             -framework Foundation \
-            -lxml2 -liconv -lz \
+            -lz \
             -Wl,-ld_classic \
+            -Wl,-x \
             -Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-undefined,error -Wl,-fatal_warnings \
             -o "${WS}/build/ldid"
           chmod 755 "${WS}/build/ldid"
